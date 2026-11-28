@@ -1,35 +1,27 @@
 """
-Telegram tarjimon bot (aiogram 3.x)
+Latifa Telegram bot (aiogram 3.x)
 
-Rejimlar:
-  🌍 Hamma tildan -> O'zbek (til avtomatik aniqlanadi)
-  🇬🇧 Ingliz -> O'zbek
-  🇺🇿 O'zbek -> Ingliz
-  🇷🇺 Rus -> O'zbek
-  🇺🇿 O'zbek -> Rus
-
-Statistika SQLite bazasida (bot.db) saqlanadi, bot qayta ishga tushsa ham yo'qolmaydi.
+Tugmani bossangiz, bot tasodifiy latifa aytadi. Latifalar ro'yxat tugaguncha takrorlanmaydi.
+Ma'lumot saqlash kerak emas, shuning uchun baza yo'q.
 """
 import asyncio
 import html
 import logging
 import os
-from contextlib import suppress
+import random
 
-import aiosqlite
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     CallbackQuery,
     ErrorEvent,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
 )
-from aiogram.utils.keyboard import InlineKeyboardBuilder
-from aiohttp import ClientSession, ClientTimeout, web  # aiogram bilan birga o'rnatiladi
-from deep_translator import GoogleTranslator
+from aiohttp import web  # aiogram bilan birga o'rnatiladi
 from dotenv import load_dotenv
 
 # ---------------------------------------------------------------- Sozlamalar
@@ -40,336 +32,147 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise SystemExit("BOT_TOKEN topilmadi. .env faylini yarating (.env.example ga qarang).")
 
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)  # umumiy statistikani ko'rish uchun
-DB_PATH = os.getenv("DB_PATH", "bot.db")
-MAX_CHARS = 3000          # bitta xabardagi eng ko'p belgi
-TRANSLATE_TIMEOUT = 20    # soniya
-TZ_SHIFT = "+5 hours"     # Toshkent vaqti (UTC+5), statistikadagi "bugun" uchun
-
-# kalit: (tugma matni, manba til, maqsad til)
-MODES = {
-    "auto_uz": ("🌍 Hamma tildan → 🇺🇿 O'zbek", "auto", "uz"),
-    "en_uz": ("🇬🇧 Ingliz → 🇺🇿 O'zbek", "en", "uz"),
-    "uz_en": ("🇺🇿 O'zbek → 🇬🇧 Ingliz", "uz", "en"),
-    "ru_uz": ("🇷🇺 Rus → 🇺🇿 O'zbek", "ru", "uz"),
-    "uz_ru": ("🇺🇿 O'zbek → 🇷🇺 Rus", "uz", "ru"),
-}
-DEFAULT_MODE = "auto_uz"
-
-BTN_MODE = "🔄 Tilni tanlash"
-BTN_MYSTATS = "📊 Mening statistikam"
-BTN_HELP = "ℹ️ Yordam"
+BTN_JOKE = "😂 Latifa aytib ber"
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 
+# ------------------------------------------------------------------ Latifalar
+JOKES = [
+    "Afandi eshagini qidirib yurib, ketma-ket «Shukr, shukr!» deb ketardi.\n"
+    "— Eshaging yo'qolgan-ku, nega shukr qilyapsan? — deb so'rashdi.\n"
+    "— Chunki men uning ustida o'tirmagan ekanman. Bo'lmasa men ham yo'qolgan bo'lardim!",
 
-# ------------------------------------------------------------------- Baza
-async def init_db() -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                user_id     INTEGER PRIMARY KEY,
-                full_name   TEXT,
-                username    TEXT,
-                mode        TEXT DEFAULT 'auto_uz',
-                joined_at   TEXT DEFAULT CURRENT_TIMESTAMP,
-                last_active TEXT DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS translations (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id    INTEGER,
-                mode       TEXT,
-                chars      INTEGER,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE INDEX IF NOT EXISTS idx_tr_user ON translations(user_id);
-            CREATE INDEX IF NOT EXISTS idx_tr_date ON translations(created_at);
-            """
-        )
-        await db.commit()
+    "Afandidan so'rashdi:\n"
+    "— Dunyoning o'rtasi qayerda?\n"
+    "Afandi eshagining oyog'i turgan joyni ko'rsatdi:\n"
+    "— Mana shu yerda. Ishonmasangiz, o'lchab ko'ring.",
 
+    "Afandi qo'shnisidan qozon qarz olib, qaytarganda ichiga kichkina qozon solib berdi.\n"
+    "— Bu nima? — deb hayron bo'ldi qo'shni.\n"
+    "— Qozoningiz bola tug'ibdi.\n"
+    "Qo'shni xursand bo'ldi. Ertasi kuni Afandi yana qozon so'radi, ammo bu safar qaytarmadi.\n"
+    "— Qozoningiz vafot etdi.\n"
+    "— Qozon ham o'ladimi?!\n"
+    "— Tug'adigan bo'lsa, o'ladi ham-da!",
 
-async def upsert_user(user) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """
-            INSERT INTO users (user_id, full_name, username) VALUES (?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                full_name = excluded.full_name,
-                username = excluded.username,
-                last_active = CURRENT_TIMESTAMP
-            """,
-            (user.id, user.full_name, user.username),
-        )
-        await db.commit()
+    "Afandi mehmonga bordi. Mezbon unga sho'rva qo'ydi, ammo go'shti yo'q, faqat suv.\n"
+    "— Bu qanday sho'rva? — deb so'radi Afandi.\n"
+    "— Bu go'sht qaynagan suvning suvi, — dedi mezbon.\n"
+    "— Unda menga suvning suvining suvidan quyib bering, — dedi Afandi, — dasturxonda shu yetishmayapti.",
 
+    "O'qituvchi:\n"
+    "— Bolalar, besh o'rikdan ikkitasini yesangiz, nechta qoladi?\n"
+    "Sardor o'ylanib turib:\n"
+    "— Ustoz, bizda hech qachon o'rik qolmaydi. Hammasini yeb qo'yamiz.",
 
-async def get_mode(user_id: int) -> str:
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT mode FROM users WHERE user_id = ?", (user_id,)) as cur:
-            row = await cur.fetchone()
-    return row[0] if row and row[0] in MODES else DEFAULT_MODE
+    "Domla:\n"
+    "— Nega darsga kech qoldingiz?\n"
+    "Talaba:\n"
+    "— Maktab oldida «Sekin yuring» deb yozib qo'yilgan ekan, domla.",
 
+    "Ona o'g'liga:\n"
+    "— Telefonni qo'yib, dars qil!\n"
+    "— Ona, dars ham telefonda-ku.\n"
+    "— Unda nega ekranda multfilm?\n"
+    "— Bu... fan bo'yicha qo'shimcha material.",
 
-async def set_mode(user_id: int, mode: str) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET mode = ? WHERE user_id = ?", (mode, user_id))
-        await db.commit()
+    "Bemor shifokorga:\n"
+    "— Doktor, kuniga o'nta piyola choy ichaman.\n"
+    "— Bu ko'p, kamaytiring.\n"
+    "Bemor ertasi kuni keldi:\n"
+    "— Doktor, tavsiyangizga amal qildim, endi kichikroq piyolalardan ichaman.",
 
+    "Xotin erining oldida kiyimlarini kiyib ko'rib:\n"
+    "— Men semirib ketdimmi?\n"
+    "Er bir oz o'ylab:\n"
+    "— Yo'q, kiyimlar kichrayib ketibdi.\n"
+    "Shundan keyin er uch kun oshxonada ovqat yedi.",
 
-async def log_translation(user_id: int, mode: str, chars: int) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT INTO translations (user_id, mode, chars) VALUES (?, ?, ?)",
-            (user_id, mode, chars),
-        )
-        await db.commit()
+    "Chol ko'zoynagini qidirib, butun uyni ag'dardi.\n"
+    "— Kampir, ko'zoynagim qani?\n"
+    "— Peshonangda-ku!\n"
+    "— Rahmat! Hozir uni olib qo'yaman... Faqat bitta muammo bor: endi uni topish uchun yana "
+    "ko'zoynak kerak ekan-da.",
+]
 
-
-async def _one(db, sql: str, params: tuple = ()):
-    async with db.execute(sql, params) as cur:
-        row = await cur.fetchone()
-    return row[0] or 0
+# Har bir foydalanuvchi uchun "qolgan latifalar" ro'yxati (xotirada saqlanadi).
+# Bot qayta ishga tushsa, ro'yxat yangidan aralashtiriladi: bu muammo emas.
+_remaining: dict[int, list[int]] = {}
+_last_shown: dict[int, int] = {}
 
 
-async def get_global_stats() -> dict:
-    today = f"date('now','{TZ_SHIFT}')"
-    async with aiosqlite.connect(DB_PATH) as db:
-        s = {
-            "users": await _one(db, "SELECT COUNT(*) FROM users"),
-            "new_today": await _one(
-                db, f"SELECT COUNT(*) FROM users WHERE date(joined_at,'{TZ_SHIFT}') = {today}"
-            ),
-            "active_today": await _one(
-                db, f"SELECT COUNT(*) FROM users WHERE date(last_active,'{TZ_SHIFT}') = {today}"
-            ),
-            "active_week": await _one(
-                db,
-                f"SELECT COUNT(*) FROM users "
-                f"WHERE date(last_active,'{TZ_SHIFT}') >= date('now','{TZ_SHIFT}','-6 days')",
-            ),
-            "tr_total": await _one(db, "SELECT COUNT(*) FROM translations"),
-            "tr_today": await _one(
-                db,
-                f"SELECT COUNT(*) FROM translations WHERE date(created_at,'{TZ_SHIFT}') = {today}",
-            ),
-            "chars_total": await _one(db, "SELECT SUM(chars) FROM translations"),
-        }
-        async with db.execute(
-            "SELECT mode, COUNT(*) FROM translations GROUP BY mode ORDER BY COUNT(*) DESC"
-        ) as cur:
-            s["by_mode"] = await cur.fetchall()
-        async with db.execute(
-            "SELECT u.full_name, COUNT(*) c FROM translations t "
-            "JOIN users u ON u.user_id = t.user_id "
-            "GROUP BY t.user_id ORDER BY c DESC LIMIT 5"
-        ) as cur:
-            s["top_users"] = await cur.fetchall()
-    return s
+def next_joke_index(user_id: int) -> int:
+    """Latifalarni aralashtirib beradi: hammasi aytilmaguncha takrorlanmaydi."""
+    bag = _remaining.get(user_id)
+    if not bag:
+        bag = list(range(len(JOKES)))
+        random.shuffle(bag)
+        # yangi aylanish oldingi aylanishning oxirgi latifasi bilan boshlanmasin
+        if len(bag) > 1 and bag[-1] == _last_shown.get(user_id):
+            bag[0], bag[-1] = bag[-1], bag[0]
+        _remaining[user_id] = bag
+    idx = bag.pop()
+    _last_shown[user_id] = idx
+    return idx
 
 
-async def get_user_stats(user_id: int) -> tuple[int, int]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        count = await _one(db, "SELECT COUNT(*) FROM translations WHERE user_id = ?", (user_id,))
-        chars = await _one(db, "SELECT SUM(chars) FROM translations WHERE user_id = ?", (user_id,))
-    return count, chars
-
-
-# ------------------------------------------------------------- Tarjima qismi
-async def _translate_gtx(text: str, source: str, target: str) -> str:
-    """1-usul: Google'ning gtx manzili (serverlarda odatda bloklanmaydi)."""
-    url = "https://translate.googleapis.com/translate_a/single"
-    params = {"client": "gtx", "sl": source, "tl": target, "dt": "t"}
-    timeout = ClientTimeout(total=TRANSLATE_TIMEOUT)
-    async with ClientSession(timeout=timeout) as session:
-        async with session.post(url, params=params, data={"q": text}) as resp:
-            resp.raise_for_status()
-            data = await resp.json(content_type=None)
-    # javob: [[["tarjima", "asl matn", ...], ...], ...] — bo'laklarni birlashtiramiz
-    return "".join(part[0] for part in data[0] if part and part[0])
-
-
-def _translate_deep_sync(text: str, source: str, target: str) -> str:
-    return GoogleTranslator(source=source, target=target).translate(text)
-
-
-async def _translate_deep(text: str, source: str, target: str) -> str:
-    """2-usul (zaxira): deep-translator. U "sinxron" ishlaydi, shuning uchun alohida oqimda
-    chaqiramiz, aks holda tarjima paytida bot boshqa foydalanuvchilarga javob bera olmay qoladi."""
-    return await asyncio.to_thread(_translate_deep_sync, text, source, target)
-
-
-async def translate(text: str, source: str, target: str) -> str | None:
-    last_error: Exception | None = None
-    for name, provider in (("gtx", _translate_gtx), ("deep-translator", _translate_deep)):
-        try:
-            result = await asyncio.wait_for(provider(text, source, target), timeout=TRANSLATE_TIMEOUT)
-            if result and result.strip():
-                return result
-        except Exception as e:  # keyingi usulga o'tamiz
-            last_error = e
-            logging.warning("Tarjima usuli '%s' ishlamadi: %s: %s", name, type(e).__name__, e)
-    if last_error:
-        raise last_error
-    return None
+def joke_text(idx: int) -> str:
+    return f"😂 <b>Latifa {idx + 1}/{len(JOKES)}</b>\n\n{html.escape(JOKES[idx])}"
 
 
 # ------------------------------------------------------------------ Tugmalar
 def main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=BTN_MODE)],
-            [KeyboardButton(text=BTN_MYSTATS), KeyboardButton(text=BTN_HELP)],
-        ],
+        keyboard=[[KeyboardButton(text=BTN_JOKE)]],
         resize_keyboard=True,
     )
 
 
-def modes_keyboard(current: str):
-    kb = InlineKeyboardBuilder()
-    for key, (label, _, _) in MODES.items():
-        mark = "✅ " if key == current else ""
-        kb.button(text=f"{mark}{label}", callback_data=f"mode:{key}")
-    kb.adjust(1)
-    return kb.as_markup()
+def more_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🔄 Yana latifa", callback_data="more")]]
+    )
 
 
 # ------------------------------------------------------------------ Buyruqlar
 @dp.message(CommandStart())
 async def cmd_start(m: Message):
-    await upsert_user(m.from_user)
     await m.answer(
         f"Salom, <b>{html.escape(m.from_user.full_name)}</b>! 👋\n\n"
-        "Men tarjimon botman. Matn yuboring, men uni tarjima qilaman.\n"
-        "Avval tarjima yo'nalishini tanlang 👇",
+        f"Men latifa botman. Pastdagi «{BTN_JOKE}» tugmasini bosing, "
+        "sizni kuldirishga harakat qilaman 😄",
         parse_mode="HTML",
         reply_markup=main_keyboard(),
     )
-    await show_modes(m)
 
 
 @dp.message(Command("help"))
-@dp.message(F.text == BTN_HELP)
 async def cmd_help(m: Message):
     await m.answer(
-        "ℹ️ <b>Yordam</b>\n\n"
-        "1. «🔄 Tilni tanlash» tugmasi orqali yo'nalishni tanlang.\n"
-        "2. Tarjima qilinadigan matnni yuboring.\n\n"
-        "<b>Yo'nalishlar:</b>\n"
-        + "\n".join(f"• {label}" for label, _, _ in MODES.values())
-        + f"\n\nBitta xabarda eng ko'pi bilan {MAX_CHARS} belgi.\n"
-        "Buyruqlar: /mode, /mystats",
-        parse_mode="HTML",
+        "ℹ️ Latifa uchun «" + BTN_JOKE + "» tugmasini yoki /latifa buyrug'ini bosing.\n"
+        f"Menda {len(JOKES)} ta latifa bor, ular aylanib takrorlanadi.",
     )
 
 
-@dp.message(Command("mode"))
-@dp.message(F.text == BTN_MODE)
-async def show_modes(m: Message):
-    await upsert_user(m.from_user)
-    current = await get_mode(m.from_user.id)
-    await m.answer("Tarjima yo'nalishini tanlang:", reply_markup=modes_keyboard(current))
+@dp.message(Command("latifa"))
+@dp.message(F.text == BTN_JOKE)
+async def send_joke(m: Message):
+    idx = next_joke_index(m.from_user.id)
+    await m.answer(joke_text(idx), parse_mode="HTML", reply_markup=more_keyboard())
 
 
-@dp.callback_query(F.data.startswith("mode:"))
-async def on_mode(call: CallbackQuery):
-    key = call.data.split(":", 1)[1]
-    if key not in MODES:
-        await call.answer("Noma'lum rejim", show_alert=True)
-        return
-    await upsert_user(call.from_user)
-    await set_mode(call.from_user.id, key)
-    with suppress(TelegramBadRequest):  # xabar o'zgarmagan bo'lsa Telegram xato beradi
-        await call.message.edit_text(
-            f"✅ Tanlandi: {MODES[key][0]}\n\nEndi tarjima qilinadigan matnni yuboring.",
-            reply_markup=modes_keyboard(key),
-        )
-    await call.answer("Saqlandi")  # bo'lmasa tugma "aylanib" turadi
+@dp.callback_query(F.data == "more")
+async def on_more(call: CallbackQuery):
+    idx = next_joke_index(call.from_user.id)
+    await call.message.answer(joke_text(idx), parse_mode="HTML", reply_markup=more_keyboard())
+    await call.answer()  # bo'lmasa tugma "aylanib" turadi
 
 
-@dp.message(Command("mystats"))
-@dp.message(F.text == BTN_MYSTATS)
-async def my_stats(m: Message):
-    count, chars = await get_user_stats(m.from_user.id)
-    await m.answer(
-        "📊 <b>Sizning statistikangiz</b>\n\n"
-        f"Tarjimalar soni: <b>{count}</b>\n"
-        f"Tarjima qilingan belgilar: <b>{chars}</b>",
-        parse_mode="HTML",
-    )
-
-
-@dp.message(Command("stats"))
-async def admin_stats(m: Message):
-    if not ADMIN_ID:
-        await m.answer("ADMIN_ID .env faylida ko'rsatilmagan.")
-        return
-    if m.from_user.id != ADMIN_ID:
-        return  # begonalarga javob bermaymiz
-
-    s = await get_global_stats()
-    by_mode = "\n".join(
-        f"  • {MODES[k][0] if k in MODES else k}: <b>{c}</b>" for k, c in s["by_mode"]
-    ) or "  hali yo'q"
-    top = "\n".join(
-        f"  {i}. {html.escape(name or 'Noma`lum')} — <b>{c}</b>"
-        for i, (name, c) in enumerate(s["top_users"], 1)
-    ) or "  hali yo'q"
-
-    await m.answer(
-        "📊 <b>Bot statistikasi</b>\n\n"
-        f"👥 Foydalanuvchilar: <b>{s['users']}</b>\n"
-        f"🆕 Bugun qo'shilgan: <b>{s['new_today']}</b>\n"
-        f"🟢 Bugun faol: <b>{s['active_today']}</b>\n"
-        f"📅 7 kunda faol: <b>{s['active_week']}</b>\n\n"
-        f"🔤 Jami tarjimalar: <b>{s['tr_total']}</b>\n"
-        f"📆 Bugungi tarjimalar: <b>{s['tr_today']}</b>\n"
-        f"✍️ Jami belgilar: <b>{s['chars_total']}</b>\n\n"
-        f"🌐 <b>Yo'nalishlar bo'yicha:</b>\n{by_mode}\n\n"
-        f"🏆 <b>Eng faol 5 foydalanuvchi:</b>\n{top}",
-        parse_mode="HTML",
-    )
-
-
-# ------------------------------------------------------- Asosiy: matnni tarjima qilish
-@dp.message(F.text)
-async def on_text(m: Message):
-    text = m.text.strip()
-    if not text or text.startswith("/"):
-        return
-    if len(text) > MAX_CHARS:
-        await m.answer(f"⚠️ Matn juda uzun ({len(text)} belgi). {MAX_CHARS} belgidan oshmasin.")
-        return
-
-    await upsert_user(m.from_user)
-    mode = await get_mode(m.from_user.id)
-    _, source, target = MODES[mode]
-
-    await bot.send_chat_action(m.chat.id, "typing")
-    try:
-        result = await translate(text, source, target)
-    except asyncio.TimeoutError:
-        await m.answer("⏳ Tarjima uzoq davom etdi. Birozdan keyin qayta urinib ko'ring.")
-        return
-    except Exception:
-        logging.exception("Tarjima xatosi")
-        await m.answer("😕 Tarjima qilib bo'lmadi. Birozdan keyin qayta urinib ko'ring.")
-        return
-
-    if not result:
-        await m.answer("🤔 Bu matnni tarjima qilib bo'lmadi. Boshqa matn yuboring.")
-        return
-
-    await m.answer(result)  # parse_mode yo'q: tarjima ichidagi < > belgilari xato bermaydi
-    await log_translation(m.from_user.id, mode, len(text))
-
-
-# Matn bo'lmagan xabarlar (rasm, stiker, ovoz...)
+# Boshqa har qanday xabar (matn, rasm, stiker...)
 @dp.message()
 async def on_other(m: Message):
-    await m.answer("📝 Iltimos, tarjima uchun faqat matn yuboring.")
+    await m.answer(f"Latifa eshitmoqchimisiz? «{BTN_JOKE}» tugmasini bosing 😊", reply_markup=main_keyboard())
 
 
 # ---------------------------------------------------------- Global xatolar
@@ -379,9 +182,9 @@ async def on_error(event: ErrorEvent):
     return True  # bot to'xtab qolmaydi
 
 
+# ----------------------------------------------------- Render uchun health server
 async def start_health_server() -> web.AppRunner | None:
-    """Render "web service" portni tinglashni talab qiladi. PORT bo'lmasa (kompyuterda) o'tkazib yuboriladi.
-    /health manzilini UptimeRobot kabi xizmat bilan ping qilib tursangiz, bepul tarifda bot uxlab qolmaydi."""
+    """Render "web service" portni tinglashni talab qiladi. PORT bo'lmasa (kompyuterda) o'tkazib yuboriladi."""
     port = os.getenv("PORT")
     if not port:
         return None
@@ -400,7 +203,6 @@ async def start_health_server() -> web.AppRunner | None:
 
 
 async def main():
-    await init_db()
     runner = await start_health_server()
     me = await bot.get_me()
     logging.info("Bot ishga tushdi: @%s", me.username)
