@@ -28,7 +28,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from aiohttp import web  # aiogram bilan birga o'rnatiladi
+from aiohttp import ClientSession, ClientTimeout, web  # aiogram bilan birga o'rnatiladi
 from deep_translator import GoogleTranslator
 from dotenv import load_dotenv
 
@@ -178,17 +178,42 @@ async def get_user_stats(user_id: int) -> tuple[int, int]:
 
 
 # ------------------------------------------------------------- Tarjima qismi
-def _translate_sync(text: str, source: str, target: str) -> str:
+async def _translate_gtx(text: str, source: str, target: str) -> str:
+    """1-usul: Google'ning gtx manzili (serverlarda odatda bloklanmaydi)."""
+    url = "https://translate.googleapis.com/translate_a/single"
+    params = {"client": "gtx", "sl": source, "tl": target, "dt": "t"}
+    timeout = ClientTimeout(total=TRANSLATE_TIMEOUT)
+    async with ClientSession(timeout=timeout) as session:
+        async with session.post(url, params=params, data={"q": text}) as resp:
+            resp.raise_for_status()
+            data = await resp.json(content_type=None)
+    # javob: [[["tarjima", "asl matn", ...], ...], ...] — bo'laklarni birlashtiramiz
+    return "".join(part[0] for part in data[0] if part and part[0])
+
+
+def _translate_deep_sync(text: str, source: str, target: str) -> str:
     return GoogleTranslator(source=source, target=target).translate(text)
 
 
+async def _translate_deep(text: str, source: str, target: str) -> str:
+    """2-usul (zaxira): deep-translator. U "sinxron" ishlaydi, shuning uchun alohida oqimda
+    chaqiramiz, aks holda tarjima paytida bot boshqa foydalanuvchilarga javob bera olmay qoladi."""
+    return await asyncio.to_thread(_translate_deep_sync, text, source, target)
+
+
 async def translate(text: str, source: str, target: str) -> str | None:
-    # deep-translator "sinxron" ishlaydi, shuning uchun alohida oqimda chaqiramiz,
-    # aks holda tarjima paytida bot boshqa foydalanuvchilarga javob bera olmay qoladi.
-    return await asyncio.wait_for(
-        asyncio.to_thread(_translate_sync, text, source, target),
-        timeout=TRANSLATE_TIMEOUT,
-    )
+    last_error: Exception | None = None
+    for name, provider in (("gtx", _translate_gtx), ("deep-translator", _translate_deep)):
+        try:
+            result = await asyncio.wait_for(provider(text, source, target), timeout=TRANSLATE_TIMEOUT)
+            if result and result.strip():
+                return result
+        except Exception as e:  # keyingi usulga o'tamiz
+            last_error = e
+            logging.warning("Tarjima usuli '%s' ishlamadi: %s: %s", name, type(e).__name__, e)
+    if last_error:
+        raise last_error
+    return None
 
 
 # ------------------------------------------------------------------ Tugmalar
